@@ -1,6 +1,6 @@
 """
 RunPod Serverless Handler — Face Detection + Bib Number Recognition
-GPU-optimized with two-phase processing: parallel I/O then sequential GPU.
+GPU-optimized: parallel downloads feeding sequential GPU inference.
 
 Supported modes: "face" | "bib" | "both"  (default: "face")
 
@@ -100,6 +100,10 @@ class Config:
     FACE_DET_SIZE       1280    InsightFace detector input size (square). The
                                 640 default missed small faces in wide shots;
                                 1280 matches the ~1280px indexing derivative.
+    MAX_FACES_PER_IMAGE    0    Keep only the N largest faces of each photo and
+                                skip embedding the rest (0 = no limit). Each
+                                face costs ~117 ms, and finish-line crowds add
+                                dozens of tiny ones nobody searches for.
     MIN_BIB_CONFIDENCE  0.45    Minimum OCR confidence to accept a bib detection
     MIN_BIB_DIGITS        2     Minimum digits accepted as a valid bib number
     MAX_BIB_DIGITS        5     Maximum digits accepted as a valid bib number
@@ -117,6 +121,7 @@ class Config:
     gpu_ctx: int
     face_model: str
     face_det_size: int
+    max_faces_per_image: int
     min_bib_confidence: float
     min_bib_digits: int
     max_bib_digits: int
@@ -133,6 +138,7 @@ class Config:
             gpu_ctx=int(os.getenv("GPU_CTX", "0")),
             face_model=os.getenv("FACE_MODEL", "buffalo_l"),
             face_det_size=int(os.getenv("FACE_DET_SIZE", "1280")),
+            max_faces_per_image=max(0, int(os.getenv("MAX_FACES_PER_IMAGE", "0"))),
             min_bib_confidence=float(os.getenv("MIN_BIB_CONFIDENCE", "0.45")),
             min_bib_digits=int(os.getenv("MIN_BIB_DIGITS", "2")),
             max_bib_digits=int(os.getenv("MAX_BIB_DIGITS", "5")),
@@ -309,9 +315,10 @@ class FaceDetector:
 
     def __init__(self, config: Config) -> None:
         logger.info(
-            "Loading InsightFace model=%s ctx_id=%d det_size=%d ...",
-            config.face_model, config.gpu_ctx, config.face_det_size,
+            "Loading InsightFace model=%s ctx_id=%d det_size=%d max_faces=%d ...",
+            config.face_model, config.gpu_ctx, config.face_det_size, config.max_faces_per_image,
         )
+        self._max_faces = config.max_faces_per_image
         self._app = FaceAnalysis(name=config.face_model)
         # det_size is the detector's working resolution. The library default
         # (640) squeezes a whole race photo into 640px, at which a runner a few
@@ -326,12 +333,15 @@ class FaceDetector:
 
     def process(self, image: np.ndarray) -> list[FaceData]:
         """
-        Detect all faces in image.
+        Detect faces in image: all of them, or the MAX_FACES_PER_IMAGE largest.
         Returns list of FaceData sorted by detection score (highest first).
         Returns [] if no faces found. Never raises.
         """
         try:
-            faces = self._app.get(image)
+            # The cap applies between detection and embedding, so dropped faces
+            # cost nothing. "max" ranks by area alone; the default metric also
+            # favours the center and would drop a runner near the edge.
+            faces = self._app.get(image, max_num=self._max_faces, det_metric="max")
             results = [
                 FaceData(
                     face_index=idx,
@@ -545,23 +555,23 @@ class BibDetector:
 
 
 # =============================================================================
-# Batch Processor — two-phase GPU architecture
+# Batch Processor — downloads ahead, GPU in sequence
 # =============================================================================
 
 class BatchProcessor:
     """
-    Processes a list of {id, url} items in two strict phases:
+    Processes a list of {id, url} items, downloading ahead of the GPU:
 
-    Phase 1 — Parallel download (I/O bound, GPU idle):
-        All images downloaded concurrently via ThreadPoolExecutor.
+    Download (I/O bound):
+        All images are queued at once on a ThreadPoolExecutor.
         Thread count = MAX_DOWNLOAD_WORKERS (default 30).
         Each thread has a bounded lifetime: HTTP timeout = REQUEST_TIMEOUT.
         Failures return (item, None) — never propagate to the pool.
 
-    Phase 2 — Sequential GPU inference (GPU bound, no CUDA contention):
-        Linear for-loop over downloaded images.
+    GPU inference (sequential, no CUDA contention):
+        Consumes the downloads in order as they land, so the GPU starts on the
+        first image instead of waiting for the whole batch.
         Each image wrapped in try/except — one failure never blocks others.
-        GPU runs at maximum utilization with zero context-switching overhead.
     """
 
     def __init__(
@@ -577,23 +587,21 @@ class BatchProcessor:
         self._bib_detector = bib_detector
 
     def process(self, items: list[dict], mode: str) -> list[dict]:
-        # Phase 1: Download all images in parallel (pure I/O)
-        # executor.map() over a finite list — guaranteed to terminate because:
+        # ex.map() queues every download right away and yields them in order.
+        # Iterating it inside the `with` overlaps downloads with inference.
+        # It is guaranteed to terminate because:
         # - each download has a hard HTTP timeout (REQUEST_TIMEOUT seconds)
         # - _download_item never raises, always returns a tuple
-        with ThreadPoolExecutor(max_workers=self._config.max_download_workers) as ex:
-            downloaded = list(ex.map(self._download_item, items))
-
-        # Phase 2: GPU inference — sequential, bounded, isolated per image
         results = []
-        for item, img in downloaded:
-            try:
-                results.append(self._process_gpu(item, img, mode))
-            except Exception as exc:
-                logger.error("GPU processing failed id=%s: %s", item.get("id"), exc)
-                results.append(
-                    ImageResult(id=item.get("id"), error=str(exc)).to_dict_by_mode(mode)
-                )
+        with ThreadPoolExecutor(max_workers=self._config.max_download_workers) as ex:
+            for item, img in ex.map(self._download_item, items):
+                try:
+                    results.append(self._process_gpu(item, img, mode))
+                except Exception as exc:
+                    logger.error("GPU processing failed id=%s: %s", item.get("id"), exc)
+                    results.append(
+                        ImageResult(id=item.get("id"), error=str(exc)).to_dict_by_mode(mode)
+                    )
 
         return results
 

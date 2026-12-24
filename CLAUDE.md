@@ -197,4 +197,5 @@ See [API_USAGE.md](API_USAGE.md) for complete API documentation with examples.
 ### Troubleshooting GPU Issues
 - **Error "CUDA not available"**: Rebuild Docker image with CUDA base
 - **Slow processing**: Verify you're using GPU worker in RunPod dashboard
+- **Slow or noisy face indexing**: set `MAX_FACES_PER_IMAGE` on the endpoint (10 is a good start; 0 = no limit) to embed only the largest faces of each photo
 - **OOM errors**: Reduce `MAX_WORKERS` or use GPU with more memory
