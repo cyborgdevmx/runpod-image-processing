@@ -116,7 +116,7 @@ curl -X POST https://api.runpod.ai/v2/{ENDPOINT_ID}/runsync \
 ```json
 {
   "faces_count": 1,
-  "embedding": [0.123, -0.456, ...], // First face only, 512 dims
+  "embedding": [0.123, -0.456, ...], // Main face only (largest, most centered), 512 dims
   "error": null
 }
 ```
@@ -274,7 +274,7 @@ curl -X POST https://api.runpod.ai/v2/{ENDPOINT_ID}/runsync \
 ```json
 {
   "faces_count": 1,
-  "embedding": [0.123, -0.456, ...], // First face only
+  "embedding": [0.123, -0.456, ...], // Main face only (largest, most centered)
   "bibs_count": 1,
   "bibs": [
     {

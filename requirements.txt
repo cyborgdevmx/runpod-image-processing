@@ -1,7 +1,9 @@
 numpy==1.26.4
 requests
 opencv-python-headless
-insightface
+# Pinned: 2.x (Sept 2026) is a new major the worker has never run, and an unpinned
+# rebuild would pull it. 1.0.1 was the latest when the current image was built.
+insightface==1.0.1
 onnxruntime-gpu==1.16.3
 runpod
 paddleocr==2.10.0
