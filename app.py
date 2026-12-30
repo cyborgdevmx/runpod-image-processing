@@ -41,7 +41,7 @@ OUTPUT — Batch mode:
 OUTPUT — Single mode:
     {
         "faces_count": 1,
-        "embedding": [...512 floats],   // first face only; null if no face detected
+        "embedding": [...512 floats],   // main face only; null if no face detected
         "bibs_count": 1,
         "bibs": [{"number": "1234", "confidence": 0.91, "bbox": [[x,y], ...]}],
         "error": null
@@ -70,6 +70,7 @@ import numpy as np
 import requests
 import runpod
 from insightface.app import FaceAnalysis
+from insightface.app.common import Face
 from paddleocr import PaddleOCR
 
 logging.basicConfig(
@@ -100,6 +101,9 @@ class Config:
     FACE_DET_SIZE       1280    InsightFace detector input size (square). The
                                 640 default missed small faces in wide shots;
                                 1280 matches the ~1280px indexing derivative.
+    SELFIE_DET_SIZE      640    Detector input size for single mode (selfies).
+                                At 1280 a face filling 40%+ of an upright
+                                selfie is larger than the detector can see.
     MIN_BIB_CONFIDENCE  0.45    Minimum OCR confidence to accept a bib detection
     MIN_BIB_DIGITS        2     Minimum digits accepted as a valid bib number
     MAX_BIB_DIGITS        5     Maximum digits accepted as a valid bib number
@@ -117,6 +121,7 @@ class Config:
     gpu_ctx: int
     face_model: str
     face_det_size: int
+    selfie_det_size: int
     min_bib_confidence: float
     min_bib_digits: int
     max_bib_digits: int
@@ -133,6 +138,7 @@ class Config:
             gpu_ctx=int(os.getenv("GPU_CTX", "0")),
             face_model=os.getenv("FACE_MODEL", "buffalo_l"),
             face_det_size=int(os.getenv("FACE_DET_SIZE", "1280")),
+            selfie_det_size=int(os.getenv("SELFIE_DET_SIZE", "640")),
             min_bib_confidence=float(os.getenv("MIN_BIB_CONFIDENCE", "0.45")),
             min_bib_digits=int(os.getenv("MIN_BIB_DIGITS", "2")),
             max_bib_digits=int(os.getenv("MAX_BIB_DIGITS", "5")),
@@ -309,9 +315,10 @@ class FaceDetector:
 
     def __init__(self, config: Config) -> None:
         logger.info(
-            "Loading InsightFace model=%s ctx_id=%d det_size=%d ...",
-            config.face_model, config.gpu_ctx, config.face_det_size,
+            "Loading InsightFace model=%s ctx_id=%d det_size=%d selfie_det_size=%d ...",
+            config.face_model, config.gpu_ctx, config.face_det_size, config.selfie_det_size,
         )
+        self._selfie_det_size = config.selfie_det_size
         self._app = FaceAnalysis(name=config.face_model)
         # det_size is the detector's working resolution. The library default
         # (640) squeezes a whole race photo into 640px, at which a runner a few
@@ -345,6 +352,39 @@ class FaceDetector:
         except Exception as exc:
             logger.error("FaceDetector.process failed: %s", exc)
             return []
+
+    def process_selfie(self, image: np.ndarray) -> tuple[int, list[float] | None]:
+        """
+        Embed the person taking a selfie.
+        Returns (faces detected, embedding of the main face or None). Never raises.
+
+        The detector scales the image up to its input size, so at the 1280 used
+        for race photos a close face outgrows its largest anchors and nothing is
+        found. Selfies need the opposite trade-off: a smaller input size, halved
+        once more when the face fills the frame and still isn't found.
+
+        The main face is the largest, most centered one, not the best-scored:
+        someone sharp in the background can outscore the person with the phone.
+        """
+        try:
+            for size in (self._selfie_det_size, self._selfie_det_size // 2):
+                bboxes, kpss = self._app.det_model.detect(image, input_size=(size, size))
+                if len(bboxes) > 0:
+                    break
+            else:
+                return 0, None
+
+            # Same ranking as InsightFace's own max_num=1, which would hide the count.
+            h, w = image.shape[:2]
+            x1, y1, x2, y2 = bboxes[:, :4].T
+            off_center = ((x1 + x2 - w) / 2) ** 2 + ((y1 + y2 - h) / 2) ** 2
+            i = int(((x2 - x1) * (y2 - y1) - 2 * off_center).argmax())
+            face = Face(bbox=bboxes[i, :4], kps=kpss[i], det_score=bboxes[i, 4])
+            self._app.models["recognition"].get(image, face)
+            return len(bboxes), face.embedding.tolist()
+        except Exception as exc:
+            logger.error("FaceDetector.process_selfie failed: %s", exc)
+            return 0, None
 
 
 # =============================================================================
@@ -681,10 +721,8 @@ class RequestHandler:
         result: dict[str, Any] = {"error": None}
 
         if mode in ("face", "both"):
-            faces = self._face_detector.process(img)
-            result["faces_count"] = len(faces)
             # Keep flat `embedding` field for backwards compatibility with existing clients
-            result["embedding"] = faces[0].embedding if faces else None
+            result["faces_count"], result["embedding"] = self._face_detector.process_selfie(img)
 
         if mode in ("bib", "both"):
             bibs = self._bib_detector.process(img)

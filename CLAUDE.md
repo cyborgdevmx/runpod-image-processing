@@ -99,7 +99,7 @@ docker run --gpus all -p 8000:8000 runpod-face-processing
 # Single mode - face only (mode="face"):
 {
   "faces_count": int,
-  "embedding": List[float],  # First face only, 512 dims
+  "embedding": List[float],  # Main face only (largest, most centered), 512 dims
   "error": str | None
 }
 
@@ -197,4 +197,5 @@ See [API_USAGE.md](API_USAGE.md) for complete API documentation with examples.
 ### Troubleshooting GPU Issues
 - **Error "CUDA not available"**: Rebuild Docker image with CUDA base
 - **Slow processing**: Verify you're using GPU worker in RunPod dashboard
+- **Close selfies return no face**: single mode detects at `SELFIE_DET_SIZE` (640), not `FACE_DET_SIZE` (1280, for race photos). Raising it makes the detector miss faces that fill the frame
 - **OOM errors**: Reduce `MAX_WORKERS` or use GPU with more memory
